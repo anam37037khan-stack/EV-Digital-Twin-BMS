@@ -36,6 +36,14 @@ mode = st.sidebar.selectbox(
 duration = st.sidebar.slider(
     "Simulation Duration (seconds)", 10, 120, 60
 )
+road_grade = st.sidebar.slider(
+    "Road Gradient (%)",
+    min_value=-15,
+    max_value=15,
+    value=0
+)
+
+grade_angle = np.arctan(road_grade / 100)
 
 mode_factor = {
     "Eco": 0.65,
@@ -94,17 +102,28 @@ for t in time:
         * DRIVE_EFFICIENCY / WHEEL_RADIUS
     )
 
-    rolling_resistance = 0.012 * MASS * 9.81
-    air_resistance = 0.5 * 1.225 * 0.65 * velocity**2
+    rolling_resistance = (
+    0.012 * MASS * 9.81 * np.cos(grade_angle)
+)
+
+air_resistance = (
+    0.5 * 1.225 * 0.65 * velocity**2
+)
+
+grade_resistance = (
+    MASS * 9.81 * np.sin(grade_angle)
+)
+    
 
     brake_force = brake / 100 * MAX_BRAKE_FORCE
 
-    net_force = (
-        tractive_force
-        - rolling_resistance
-        - air_resistance
-        - brake_force
-    )
+net_force = (
+    tractive_force
+    - rolling_resistance
+    - air_resistance
+    - grade_resistance
+    - brake_force
+) 
 
     acceleration = net_force / MASS
 
