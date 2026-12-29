@@ -117,7 +117,7 @@ grade_resistance = (
 
     brake_force = brake / 100 * MAX_BRAKE_FORCE
 
-net_force = (
+    net_force = (
     tractive_force
     - rolling_resistance
     - air_resistance
