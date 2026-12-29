@@ -3,18 +3,14 @@ import streamlit as st
 import numpy as np
 import plotly.graph_objects as go
 
-# ---------------- PAGE CONFIGURATION ----------------
-
 st.set_page_config(
     page_title="EV Digital Twin",
     page_icon="🔋",
     layout="wide"
 )
 
-st.title("⚡ Virtual EV Digital Twin")
-st.caption(
-    "Electric Vehicle Simulation and Battery Management System"
-)
+st.title("⚡ EV Digital Twin & Battery Management System")
+st.caption("Vehicle Dynamics | Multi-Cell Battery Simulation")
 
 # ---------------- VEHICLE PARAMETERS ----------------
 
@@ -23,18 +19,37 @@ WHEEL_RADIUS = 0.31
 GEAR_RATIO = 9.0
 MOTOR_MAX_TORQUE = 220
 MOTOR_MAX_POWER = 100000
-
 DRIVE_EFFICIENCY = 0.92
-BATTERY_CAPACITY = 60
-BATTERY_VOLTAGE = 400
-
 MAX_BRAKE_FORCE = 8000
 
-ROLLING_RESISTANCE_COEFF = 0.012
+ROLLING_COEFFICIENT = 0.012
 AIR_DENSITY = 1.225
-DRAG_COEFF = 0.65
+DRAG_COEFFICIENT = 0.65
 FRONTAL_AREA = 2.2
 GRAVITY = 9.81
+
+# ---------------- BATTERY PARAMETERS ----------------
+
+SERIES_GROUPS = 108
+GROUP_CAPACITY_AH = 150
+GROUP_RESISTANCE = 0.0009
+
+NOMINAL_CELL_VOLTAGE = 3.7
+BATTERY_CAPACITY_KWH = 59.94
+
+# ---------------- BATTERY OCV MODEL ----------------
+
+SOC_POINTS = np.array([0, 10, 50, 90, 100])
+OCV_POINTS = np.array([3.0, 3.3, 3.7, 4.05, 4.2])
+
+
+def calculate_ocv(soc_values):
+    return np.interp(
+        soc_values,
+        SOC_POINTS,
+        OCV_POINTS
+    )
+
 
 # ---------------- USER CONTROLS ----------------
 
@@ -60,9 +75,7 @@ duration = st.sidebar.slider(
 
 road_grade = st.sidebar.slider(
     "Road Gradient (%)",
-    min_value=-15,
-    max_value=15,
-    value=0
+    -15, 15, 0
 )
 
 mode_factor = {
@@ -73,14 +86,20 @@ mode_factor = {
 
 grade_angle = np.arctan(road_grade / 100)
 
-# ---------------- SIMULATION INITIAL CONDITIONS ----------------
+# ---------------- INITIAL CONDITIONS ----------------
 
 dt = 0.1
 time = np.arange(0, duration + dt, dt)
 
 speed = 0.0
-soc = 90.0
 temperature = 25.0
+
+# Small initial SOC variation between groups
+cell_soc = np.linspace(
+    89.5, 90.5, SERIES_GROUPS
+)
+
+# ---------------- DATA STORAGE ----------------
 
 speed_data = []
 rpm_data = []
@@ -89,36 +108,36 @@ power_data = []
 soc_data = []
 temperature_data = []
 voltage_data = []
+current_data = []
 acceleration_data = []
+minimum_cell_voltage_data = []
+maximum_cell_voltage_data = []
 
-# ---------------- VEHICLE SIMULATION LOOP ----------------
+# ---------------- SIMULATION ----------------
 
 for t in time:
 
-    # Convert speed from km/h to m/s
     velocity = speed / 3.6
 
-    # Calculate motor RPM
+    # Motor RPM
     motor_rpm = (
         velocity / WHEEL_RADIUS
         * GEAR_RATIO * 60 / (2 * np.pi)
     )
 
-    # Calculate requested motor torque
+    angular_velocity = motor_rpm * 2 * np.pi / 60
+
+    # Motor torque
     requested_torque = (
         throttle / 100
         * MOTOR_MAX_TORQUE
         * mode_factor
     )
 
-    # Motor power limitation
-    angular_velocity = motor_rpm * 2 * np.pi / 60
-
     if angular_velocity > 0:
         power_limited_torque = (
             MOTOR_MAX_POWER / angular_velocity
         )
-
         motor_torque = min(
             requested_torque,
             power_limited_torque
@@ -126,44 +145,32 @@ for t in time:
     else:
         motor_torque = requested_torque
 
-    motor_torque = max(0, motor_torque)
-
-    # Calculate traction force
+    # Traction force
     traction_force = (
-        motor_torque
-        * GEAR_RATIO
-        * DRIVE_EFFICIENCY
-        / WHEEL_RADIUS
+        motor_torque * GEAR_RATIO
+        * DRIVE_EFFICIENCY / WHEEL_RADIUS
     )
 
-    # Calculate resistance forces
+    # Road resistance
     rolling_resistance = (
-        ROLLING_RESISTANCE_COEFF
-        * MASS
-        * GRAVITY
+        0.012 * MASS * GRAVITY
         * np.cos(grade_angle)
     )
 
     air_resistance = (
-        0.5
-        * AIR_DENSITY
-        * DRAG_COEFF
-        * FRONTAL_AREA
-        * velocity**2
+        0.5 * AIR_DENSITY
+        * DRAG_COEFFICIENT
+        * FRONTAL_AREA * velocity**2
     )
 
     grade_resistance = (
-        MASS
-        * GRAVITY
-        * np.sin(grade_angle)
+        MASS * GRAVITY * np.sin(grade_angle)
     )
 
-    # Mechanical braking force
     brake_force = (
         brake / 100 * MAX_BRAKE_FORCE
     )
 
-    # Calculate net force
     net_force = (
         traction_force
         - rolling_resistance
@@ -172,34 +179,28 @@ for t in time:
         - brake_force
     )
 
-    # Calculate acceleration
     acceleration = net_force / MASS
 
     # Update vehicle speed
-    new_velocity = velocity + acceleration * dt
+    new_velocity = max(
+        0, velocity + acceleration * dt
+    )
 
-    # Vehicle cannot move backwards in this model
-    new_velocity = max(0, new_velocity)
-
-    # Maximum speed limit
     new_velocity = min(
-        new_velocity,
-        160 / 3.6
+        new_velocity, 160 / 3.6
     )
 
     speed = new_velocity * 3.6
 
-    # ---------------- POWER CALCULATION ----------------
+    # ---------------- BATTERY POWER ----------------
 
     mechanical_power = (
         motor_torque * angular_velocity
     )
 
-    # Simplified regenerative braking
     regen_power = (
         min(brake_force, 2500)
-        * velocity
-        * 0.65
+        * velocity * 0.65
     )
 
     battery_power = (
@@ -207,33 +208,58 @@ for t in time:
         - regen_power
     )
 
-    # ---------------- BATTERY SOC ----------------
+    # ---------------- MULTI-CELL MODEL ----------------
 
-    energy_change = (
-        battery_power * dt / 3600
+    # Estimate open-circuit voltage of each group
+    cell_ocv = calculate_ocv(cell_soc)
+
+    # Total pack open-circuit voltage
+    pack_ocv = np.sum(cell_ocv)
+
+    # Total pack internal resistance
+    pack_resistance = (
+        SERIES_GROUPS * GROUP_RESISTANCE
     )
 
-    soc -= (
-        energy_change
-        / (BATTERY_CAPACITY * 1000)
+    # Estimate battery current
+    pack_voltage_estimate = max(
+        1.0, pack_ocv
+    )
+
+    battery_current = (
+        battery_power / pack_voltage_estimate
+    )
+
+    # Update SOC of each group
+    cell_soc -= (
+        battery_current * dt
+        / (GROUP_CAPACITY_AH * 3600)
         * 100
     )
 
-    soc = np.clip(soc, 0, 100)
+    cell_soc = np.clip(
+        cell_soc, 0, 100
+    )
 
-    # ---------------- BATTERY TEMPERATURE ----------------
+    # Recalculate group voltages
+    cell_ocv = calculate_ocv(cell_soc)
+
+    cell_voltages = (
+        cell_ocv
+        - battery_current * GROUP_RESISTANCE
+    )
+
+    pack_voltage = np.sum(cell_voltages)
+
+    # Overall battery SOC
+    pack_soc = np.mean(cell_soc)
+
+    # ---------------- TEMPERATURE MODEL ----------------
 
     temperature += (
         (abs(battery_power) / 100000) * 0.015
         - (temperature - 25) * 0.0005
     ) * dt
-
-    # ---------------- BATTERY VOLTAGE ----------------
-
-    voltage = (
-        BATTERY_VOLTAGE
-        * (0.90 + 0.10 * soc / 100)
-    )
 
     # ---------------- STORE RESULTS ----------------
 
@@ -241,10 +267,20 @@ for t in time:
     rpm_data.append(motor_rpm)
     torque_data.append(motor_torque)
     power_data.append(battery_power / 1000)
-    soc_data.append(soc)
+
+    soc_data.append(pack_soc)
     temperature_data.append(temperature)
-    voltage_data.append(voltage)
+    voltage_data.append(pack_voltage)
+    current_data.append(battery_current)
     acceleration_data.append(acceleration)
+
+    minimum_cell_voltage_data.append(
+        np.min(cell_voltages)
+    )
+
+    maximum_cell_voltage_data.append(
+        np.max(cell_voltages)
+    )
 
 # ---------------- DASHBOARD ----------------
 
@@ -280,13 +316,60 @@ c5.metric(
 )
 
 c6.metric(
-    "Battery Temperature",
-    f"{temperature_data[-1]:.1f} °C"
+    "Battery Current",
+    f"{current_data[-1]:.2f} A"
 )
 
 st.divider()
 
-# ---------------- GRAPH FUNCTION ----------------
+# ---------------- BATTERY CELL MONITORING ----------------
+
+st.subheader("🔋 Multi-Cell Battery Monitoring")
+
+b1, b2, b3 = st.columns(3)
+
+b1.metric(
+    "Battery Pack Voltage",
+    f"{voltage_data[-1]:.2f} V"
+)
+
+b2.metric(
+    "Minimum Group Voltage",
+    f"{minimum_cell_voltage_data[-1]:.3f} V"
+)
+
+b3.metric(
+    "Maximum Group Voltage",
+    f"{maximum_cell_voltage_data[-1]:.3f} V"
+)
+
+# Final voltage of all 108 equivalent groups
+cell_fig = go.Figure()
+
+cell_fig.add_trace(
+    go.Scatter(
+        x=np.arange(1, SERIES_GROUPS + 1),
+        y=cell_voltages,
+        mode="lines+markers",
+        name="Group voltage"
+    )
+)
+
+cell_fig.update_layout(
+    title="Voltage Distribution Across 108 Series Groups",
+    xaxis_title="Battery Group Number",
+    yaxis_title="Voltage (V)",
+    height=400
+)
+
+st.plotly_chart(
+    cell_fig,
+    use_container_width=True
+)
+
+# ---------------- PERFORMANCE GRAPHS ----------------
+
+st.subheader("Simulation Performance")
 
 def make_chart(title, y_label, values):
 
@@ -305,7 +388,7 @@ def make_chart(title, y_label, values):
         title=title,
         xaxis_title="Time (seconds)",
         yaxis_title=y_label,
-        height=350
+        height=330
     )
 
     st.plotly_chart(
@@ -313,7 +396,6 @@ def make_chart(title, y_label, values):
         use_container_width=True
     )
 
-# ---------------- DISPLAY GRAPHS ----------------
 
 left, right = st.columns(2)
 
@@ -326,21 +408,15 @@ with left:
     )
 
     make_chart(
-        "Battery State of Charge",
+        "Battery SOC",
         "SOC (%)",
         soc_data
     )
 
     make_chart(
-        "Motor RPM",
-        "RPM",
-        rpm_data
-    )
-
-    make_chart(
-        "Vehicle Acceleration",
-        "Acceleration (m/s²)",
-        acceleration_data
+        "Battery Current",
+        "Current (A)",
+        current_data
     )
 
 with right:
@@ -352,15 +428,15 @@ with right:
     )
 
     make_chart(
-        "Battery Temperature",
-        "Temperature (°C)",
-        temperature_data
+        "Battery Voltage",
+        "Voltage (V)",
+        voltage_data
     )
 
     make_chart(
-        "Motor Torque",
-        "Torque (Nm)",
-        torque_data
+        "Battery Temperature",
+        "Temperature (°C)",
+        temperature_data
     )
 
 # ---------------- BATTERY STATUS ----------------
@@ -369,55 +445,29 @@ st.divider()
 
 st.subheader("Battery Status")
 
-st.progress(int(soc_data[-1]))
-
-st.write(
-    f"Estimated battery voltage: "
-    f"**{voltage_data[-1]:.1f} V**"
+st.progress(
+    int(np.clip(soc_data[-1], 0, 100))
 )
 
-if temperature_data[-1] > 45:
+st.write(
+    f"Estimated battery charge: "
+    f"**{soc_data[-1]:.2f}%**"
+)
 
-    st.warning(
-        "High battery temperature: "
-        "thermal protection should be investigated."
-    )
+if minimum_cell_voltage_data[-1] < 3.0:
+    st.warning("Low cell-group voltage detected.")
+
+elif maximum_cell_voltage_data[-1] > 4.2:
+    st.warning("High cell-group voltage detected.")
 
 else:
-
     st.success(
-        "Battery temperature is within "
-        "the model's normal operating range."
+        "All simulated cell-group voltages "
+        "are within the model's voltage limits."
     )
-
-# ---------------- ROAD CONDITIONS ----------------
-
-st.divider()
-
-st.subheader("Road Conditions")
-
-st.write(
-    f"Selected road gradient: **{road_grade}%**"
-)
-
-if road_grade > 0:
-
-    st.info("Vehicle is travelling uphill.")
-
-elif road_grade < 0:
-
-    st.info("Vehicle is travelling downhill.")
-
-else:
-
-    st.info("Vehicle is travelling on a flat road.")
-
-# ---------------- PROJECT INFORMATION ----------------
-
-st.divider()
 
 st.caption(
-    "Educational EV simulation using simplified "
-    "mathematical models. Not a validated vehicle "
-    "or battery safety controller."
+    "Educational equivalent battery model. "
+    "The simulated groups represent parallel cell groups. "
+    "This is not a validated BMS or real battery controller."
 )
